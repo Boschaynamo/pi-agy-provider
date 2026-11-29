@@ -474,11 +474,11 @@ const makeRuntime = (
                   request.signal.addEventListener("abort", requestAbortHandler, { once: true });
                 }
               }
-              const resumingPersistedConversation =
-                (restoredConversationPending ||
-                  modelSwitchedOnConversation ||
-                  agentSwitchedOnConversation) &&
-                conversationId !== undefined;
+              // Any turn targeting an existing conversationId can fail with a
+              // missing-conversation error (ACP -32002 or agy 1.5.20 headless
+              // `conversation "<id>" not found`, e.g. after `agy conversations clean`),
+              // so allow automatic fresh-conversation recovery with branch history.
+              const resumingPersistedConversation = conversationId !== undefined;
               const historyBootstrap =
                 !conversationId && restoreHistoryOnNextConversation
                   ? request.historyBootstrap

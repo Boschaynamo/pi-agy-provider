@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1714,8 +1715,8 @@ test("deleteDisposableAgyConversation recursively deletes subagent trees and cle
   }
 });
 
-test("reduceAgyStream strips invisible U+FFF9-U+FFFB chars without truncating subsequent deltas and RECOMMENDED_AGY_VERSION is 1.5.18", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.18");
+test("reduceAgyStream strips invisible U+FFF9-U+FFFB chars without truncating subsequent deltas and RECOMMENDED_AGY_VERSION is 1.5.20", () => {
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.20");
   assert.equal(stripHallucinatedTurnSuffix("hello \uFFF9code\uFFFA\uFFFB world"), "hello code world");
 
   const stream = [
@@ -4000,6 +4001,139 @@ test("streamAntigravity ignores stale historical Individual quota reached errors
   } finally {
     await runtime.dispose();
   }
+});
+
+test("agy 1.5.19–1.5.20 alignment: mid-session missing conversation recovers fresh, pre-compact backups are cleaned, and max effort completes", async (t) => {
+  // 1. Mid-session missing conversation (e.g. deleted by `agy conversations clean` between turns)
+  //    must automatically recover with a fresh conversation + history bootstrap instead of hard-failing.
+  const seenTurns: Array<{ conversationId?: string; prompt: string }> = [];
+  const runtime = createAntigravityRuntime(async (req) => {
+    seenTurns.push({ conversationId: req.conversationId, prompt: req.prompt });
+    if (seenTurns.length === 1) {
+      req.onConversation?.("11111111-1111-4111-8111-111111111111");
+      const ok = {
+        type: "result" as const,
+        status: "OK" as const,
+        response: "Turn 1 OK",
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      };
+      req.onActivity?.(ok);
+      return {
+        conversationId: "11111111-1111-4111-8111-111111111111",
+        status: "OK",
+        response: "Turn 1 OK",
+        activities: [ok],
+        usage: ok.usage,
+        finished: true,
+      };
+    }
+    if (req.conversationId === "11111111-1111-4111-8111-111111111111") {
+      // Simulate agy 1.5.20 headless non-zero exit + result error on unknown `--conversation`.
+      const errAct = {
+        type: "result" as const,
+        status: "ERROR" as const,
+        error: 'conversation "11111111-1111-4111-8111-111111111111" not found',
+        response: "",
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      };
+      req.onActivity?.(errAct);
+      return {
+        conversationId: "11111111-1111-4111-8111-111111111111",
+        status: "ERROR",
+        error: errAct.error,
+        response: "",
+        activities: [errAct],
+        usage: errAct.usage,
+        finished: true,
+      };
+    }
+    req.onConversation?.("22222222-2222-4222-8222-222222222222");
+    const recovered = {
+      type: "result" as const,
+      status: "OK" as const,
+      response: "Recovered seamlessly",
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    };
+    req.onActivity?.(recovered);
+    return {
+      conversationId: "22222222-2222-4222-8222-222222222222",
+      status: "OK",
+      response: "Recovered seamlessly",
+      activities: [recovered],
+      usage: recovered.usage,
+      finished: true,
+    };
+  });
+  t.after(() => runtime.dispose());
+
+  const service = runtime.runSync(AntigravityRuntime);
+  const ctrl1 = await runtime.runPromise(
+    service.beginStreamTurn({ prompt: "turn 1", modelId: "gemini-4-neon" }),
+  );
+  while (await ctrl1.next()) {}
+  await runtime.runPromise(service.finishTurn);
+
+  // Turn 2 on the same conversationId fails with agy 1.5.20's "conversation ... not found"
+  // and must automatically retry on a fresh conversation with historyBootstrap.
+  const ctrl2 = await runtime.runPromise(
+    service.beginStreamTurn({
+      prompt: "turn 2",
+      historyBootstrap: "Prior context summary",
+      modelId: "gemini-4-neon",
+    }),
+  );
+  const acts2: Array<{ type: string; status?: string }> = [];
+  for (;;) {
+    const act = await ctrl2.next();
+    if (!act) break;
+    acts2.push(act);
+  }
+  await runtime.runPromise(service.finishTurn);
+
+  assert.equal(seenTurns.length, 3, "should attempt resume then automatically recover fresh");
+  assert.equal(seenTurns[1]?.conversationId, "11111111-1111-4111-8111-111111111111");
+  assert.equal(seenTurns[2]?.conversationId, undefined);
+  assert.match(seenTurns[2]!.prompt, /Prior context summary/);
+  assert.equal(
+    acts2.some((a) => a.type === "result" && a.status === "ERROR"),
+    false,
+    "recoverable missing-conversation error must not surface to Pi",
+  );
+  assert.equal(
+    acts2.some((a) => a.type === "result" && a.status === "OK"),
+    true,
+  );
+
+  // 2. deleteDisposableAgyConversation also removes agy 1.5.20 `conversations_precompact/<id>.db*` backups.
+  const home = await mkdtemp(path.join(tmpdir(), "agy-precompact-del-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cid = "33333333-3333-4333-8333-333333333333";
+  const convDir = path.join(home, ".gemini", "antigravity-cli", "conversations");
+  const bakDir = path.join(home, ".gemini", "antigravity-cli", "conversations_precompact");
+  await mkdir(convDir, { recursive: true });
+  await mkdir(bakDir, { recursive: true });
+  await writeFile(path.join(convDir, `${cid}.db`), "main");
+  await writeFile(path.join(bakDir, `${cid}.db`), "backup");
+  await writeFile(path.join(bakDir, `${cid}.db-wal`), "wal");
+  await deleteDisposableAgyConversation(cid, home);
+  assert.equal(existsSync(path.join(convDir, `${cid}.db`)), false);
+  assert.equal(existsSync(path.join(bakDir, `${cid}.db`)), false);
+  assert.equal(existsSync(path.join(bakDir, `${cid}.db-wal`)), false);
+
+  // 3. Custom models advertising `max` effort (agy 1.5.20) appear in /m completions.
+  const customCompletions =
+    getAgyConsultCompletions("neon", [
+      {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+        defaultEffort: "high",
+      },
+    ]) ?? [];
+  assert.ok(
+    customCompletions.some((c) => c.label === "neon:max"),
+    `expected neon:max completion for model supporting max effort, got: ${customCompletions.map((c) => c.label).join(", ")}`,
+  );
 });
 
 

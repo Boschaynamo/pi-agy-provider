@@ -658,6 +658,13 @@ export function getAgyConsultCompletions(
         description: `${modelLabel} · thinking ${level}`,
       });
     }
+    if (model?.supportedEfforts.includes("max") && !(isCurrentModel && currentEffort === "max")) {
+      items.push({
+        value: `${alias}:max `,
+        label: `${alias}:max`,
+        description: `${modelLabel} · thinking max`,
+      });
+    }
   }
 
   const filtered = prefix

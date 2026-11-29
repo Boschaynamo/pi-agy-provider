@@ -3899,6 +3899,76 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     },
   });
 
+  pi.registerCommand("agy-conversations", {
+    description:
+      "Manage saved agy conversations (`list`, `compact [--dry-run|--yes|--undo|--delete-backups]`, `clean [--dry-run|--older-than 30d|--yes]`)",
+    getArgumentCompletions: (prefix) =>
+      [
+        "list",
+        "compact --dry-run",
+        "compact --yes",
+        "compact --undo",
+        "compact --delete-backups --yes",
+        "clean --dry-run --older-than 30d",
+        "clean --dry-run --min-size 50MB",
+      ]
+        .filter((value) => value.startsWith(prefix))
+        .map((value) => ({ value, label: value })),
+    handler: async (args, ctx) => {
+      const tokens = args.trim() ? args.trim().split(/\s+/) : ["list"];
+      const sub = tokens[0]!.toLowerCase();
+      if (sub !== "list" && sub !== "compact" && sub !== "clean") {
+        ctx.ui.notify(
+          'agy-conversations: usage "/agy-conversations [list | compact [--dry-run|--yes|--undo|--delete-backups] | clean [--dry-run|--older-than 30d|--min-size 50MB|--yes]]".',
+          "error",
+        );
+        return;
+      }
+      const rest = tokens.slice(1);
+      const hasFlag = (names: readonly string[]) =>
+        rest.some((tok) => names.some((n) => tok === n || tok.startsWith(`${n}=`)));
+
+      // Prevent interactive TTY confirmation hangs in headless subprocesses:
+      // default mutating subcommands (`compact`, `clean`) to `--dry-run` unless
+      // `--yes`/`-y` or `--dry-run` is explicitly passed.
+      const effectiveArgs = ["conversations", sub, ...rest];
+      let autoDryRun = false;
+      if (
+        (sub === "compact" || sub === "clean") &&
+        !hasFlag(["--dry-run", "--yes", "-y", "-h", "--help"])
+      ) {
+        effectiveArgs.push("--dry-run");
+        autoDryRun = true;
+      }
+
+      if (sub === "clean") {
+        const activeCid = await captureActiveConversationId();
+        if (activeCid && rest.some((tok) => tok.toLowerCase() === activeCid.toLowerCase())) {
+          ctx.ui.notify(
+            `agy-conversations: refusing to clean the currently active conversation (${activeCid}).`,
+            "error",
+          );
+          return;
+        }
+      }
+
+      try {
+        const res = await runAgyCommand(effectiveArgs, { timeoutMs: 120_000 });
+        const output = (res.stdout || res.stderr).trim();
+        const hint = autoDryRun
+          ? `\n(Ran with --dry-run for safety; pass --yes to apply changes.)`
+          : "";
+        ctx.ui.notify((output || `agy ${effectiveArgs.join(" ")}: done.`) + hint, "info");
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify(
+          `agy-conversations: ${detail} (requires agy >= 1.5.19 for list/clean, >= 1.5.20 for compact)`,
+          "error",
+        );
+      }
+    },
+  });
+
   pi.registerCommand("agy-tasks", {
     description: "List agy background tasks; `stop <task-id>|stop all` to terminate",
     handler: async (args, ctx) => {
