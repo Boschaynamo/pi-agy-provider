@@ -7,10 +7,33 @@
  */
 
 import { spawn } from "node:child_process";
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 import { getAgyBinary } from "./agy-diagnostics.ts";
 
 export const USAGE_TIMEOUT_MS = 30_000;
+/** Cached quota younger than this displays immediately without auto-refreshing in background. */
+export const USAGE_CACHE_FRESH_MS = 60_000;
+/** Background pre-warm skips when shared cache is younger than this. */
+export const USAGE_PREWARM_STALE_MS = 120_000;
+/** Cross-process pre-warm lock expiry (handles crashed processes). */
+const USAGE_PREWARM_LOCK_MS = 35_000;
+
+export interface CachedAgyUsage {
+  report: AgyUsageReport;
+  fetchedAt: number;
+}
 
 export interface AgyUsageBucket {
   id: string;
@@ -36,6 +59,8 @@ export interface FetchAgyUsageOptions {
   binary?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Override shared cache file path (defaults to `<agentDir>/antigravity/usage-cache.json`). Pass `""` to disable disk caching. */
+  cachePath?: string;
   /** Test seam: replaces `execFile`. */
   execFileOverride?: (
     file: string,
@@ -43,6 +68,13 @@ export interface FetchAgyUsageOptions {
     options: { timeout?: number; signal?: AbortSignal; encoding?: string; maxBuffer?: number },
     callback: (error: Error | null, stdout: string, stderr: string) => void,
   ) => unknown;
+}
+
+export interface PrewarmAgyUsageOptions extends FetchAgyUsageOptions {
+  /** Override current timestamp (ms) for testing. */
+  now?: number;
+  /** Minimum cache age (ms) before pre-warming. Defaults to `USAGE_PREWARM_STALE_MS`. */
+  staleMs?: number;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -151,7 +183,9 @@ function padTime(value: number): string {
 /** Clock-style reset matching pi-usage `/usage`: `14:30` today or `09:10 on 4 Sep`. */
 export function formatReset(iso: string, now: Date = new Date()): string | undefined {
   const reset = new Date(iso);
-  if (Number.isNaN(reset.getTime())) return undefined;
+  const ms = reset.getTime();
+  // Google returns Unix epoch 0 (`1970-01-01T00:00:00Z`) for untouched 100% windows.
+  if (Number.isNaN(ms) || ms <= 86_400_000) return undefined;
   const time = `${padTime(reset.getHours())}:${padTime(reset.getMinutes())}`;
   if (reset.toDateString() === now.toDateString()) return time;
   return `${time} on ${reset.getDate()} ${reset.toLocaleDateString("en-US", { month: "short" })}`;
@@ -160,7 +194,7 @@ export function formatReset(iso: string, now: Date = new Date()): string | undef
 /** Time until reset like Antigravity: `3d 22h`, `4h 5m`, `12m`. Undefined once it has passed. */
 export function formatRemaining(iso: string, now: Date = new Date()): string | undefined {
   const resetMs = new Date(iso).getTime();
-  if (Number.isNaN(resetMs)) return undefined;
+  if (Number.isNaN(resetMs) || resetMs <= 86_400_000) return undefined;
   const totalMinutes = Math.floor((resetMs - now.getTime()) / 60_000);
   if (totalMinutes <= 0) return undefined;
   const days = Math.floor(totalMinutes / 1440);
@@ -171,9 +205,28 @@ export function formatRemaining(iso: string, now: Date = new Date()): string | u
   return `${minutes}m`;
 }
 
+export function usageBarParts(
+  fraction: number,
+  segments = BAR_SEGMENTS,
+): { filled: string; empty: string } {
+  const filledCount = Math.round(Math.min(1, Math.max(0, fraction)) * segments);
+  return {
+    filled: "█".repeat(filledCount),
+    empty: "░".repeat(segments - filledCount),
+  };
+}
+
 export function usageBar(fraction: number, segments = BAR_SEGMENTS): string {
-  const filled = Math.round(Math.min(1, Math.max(0, fraction)) * segments);
-  return `[${"█".repeat(filled)}${"░".repeat(segments - filled)}]`;
+  const { filled, empty } = usageBarParts(fraction, segments);
+  return `[${filled}${empty}]`;
+}
+
+/** Color severity for a remaining quota fraction: green (>50%), yellow (21–50%), red (<=20%). */
+export function usageQuotaTone(fraction: number): "success" | "warning" | "error" {
+  const pct = remainingPercent(fraction);
+  if (pct <= 20) return "error";
+  if (pct <= 50) return "warning";
+  return "success";
 }
 
 /** Window label matching `/usage` (`weekly` → `Weekly limit`, `5h` → `5h limit`). */
@@ -192,13 +245,19 @@ function windowRank(bucket: AgyUsageBucket): number {
   return 2;
 }
 
+export function sortUsageBuckets(buckets: readonly AgyUsageBucket[]): AgyUsageBucket[] {
+  return [...buckets].sort((a, b) => windowRank(a) - windowRank(b));
+}
+
 function formatBucket(bucket: AgyUsageBucket, now: Date): string {
   const label = `${usageWindowLabel(bucket)}:`.padEnd(LABEL_COLUMN);
   const percent = remainingPercent(bucket.remainingFraction);
   const parts = [`${usageBar(bucket.remainingFraction)} ${percent}% left`];
   const reset = bucket.resetTime ? formatReset(bucket.resetTime, now) : undefined;
   const remaining = bucket.resetTime ? formatRemaining(bucket.resetTime, now) : undefined;
-  if (reset) parts.push(`resets ${reset}${remaining ? ` (in ${remaining})` : ""}`);
+  if (remaining && reset) parts.push(`resets in ${remaining} (${reset})`);
+  else if (remaining) parts.push(`resets in ${remaining}`);
+  else if (reset) parts.push(`resets (${reset})`);
   return `  ${label}${parts.join(" · ")}`;
 }
 
@@ -206,7 +265,7 @@ function formatBucket(bucket: AgyUsageBucket, now: Date): string {
 export function formatAgyUsageReport(report: AgyUsageReport, now: Date = new Date()): string {
   return report.groups
     .map((group) => {
-      const buckets = [...group.buckets].sort((a, b) => windowRank(a) - windowRank(b));
+      const buckets = sortUsageBuckets(group.buckets);
       const lines = [group.name];
       for (let i = 0; i < buckets.length; i++) {
         if (i > 0) lines.push("");
@@ -300,33 +359,232 @@ function defaultExec(
   }
 }
 
-/** Run `agy --print /usage` and parse the structured quota payload. */
-export async function fetchAgyUsage(options: FetchAgyUsageOptions = {}): Promise<AgyUsageReport> {
-  const binary = options.binary ?? (options.execFileOverride ? "agy" : await getAgyBinary());
-  const timeoutMs = options.timeoutMs ?? USAGE_TIMEOUT_MS;
-  const run = options.execFileOverride ?? defaultExec;
-  return new Promise((resolve, reject) => {
-    run(
-      binary,
-      buildAgyUsageArgs(timeoutMs),
-      { timeout: timeoutMs, signal: options.signal, encoding: "utf8", maxBuffer: 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (error) {
-          if (options.signal?.aborted || error.name === "AbortError") {
-            const abort = new Error(error.message);
-            abort.name = "AbortError";
-            reject(abort);
+/** Resolve the shared cross-tab usage cache path dynamically via `getAgentDir()`. */
+export function usageCacheFile(): string {
+  return path.join(getAgentDir(), "antigravity", "usage-cache.json");
+}
+
+/** Human-readable cache age (`just now`, `24s ago`, `3m ago`, `2h ago`). */
+export function formatUsageAge(fetchedAt: number, now: number = Date.now()): string {
+  const deltaSec = Math.max(0, Math.floor((now - fetchedAt) / 1000));
+  if (deltaSec < 10) return "just now";
+  if (deltaSec < 60) return `${deltaSec}s ago`;
+  const mins = Math.floor(deltaSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+export function readCachedAgyUsage(cachePath: string = usageCacheFile()): CachedAgyUsage | undefined {
+  if (!cachePath) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(cachePath, "utf8")) as unknown;
+    const rec = asRecord(raw);
+    if (!rec) return undefined;
+    const fetchedAt = asNumber(rec.fetchedAt);
+    const reportRec = asRecord(rec.report);
+    if (fetchedAt === undefined || !reportRec) return undefined;
+    const groups = Array.isArray(reportRec.groups)
+      ? reportRec.groups
+          .map(parseGroup)
+          .filter((group): group is AgyUsageGroup => group !== undefined)
+      : [];
+    if (groups.length === 0) return undefined;
+    return {
+      fetchedAt,
+      report: { description: asString(reportRec.description), groups },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeCachedAgyUsage(
+  report: AgyUsageReport,
+  fetchedAt: number = Date.now(),
+  cachePath: string = usageCacheFile(),
+): void {
+  if (!cachePath) return;
+  try {
+    const dir = path.dirname(cachePath);
+    mkdirSync(dir, { recursive: true });
+    const tmp = `${cachePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ fetchedAt, report }), "utf8");
+    renameSync(tmp, cachePath);
+  } catch {
+    // Best-effort cache write; never fail a quota fetch on read-only FS.
+  }
+}
+
+interface InFlightUsageRequest {
+  promise: Promise<AgyUsageReport>;
+  controller: AbortController;
+  waiters: number;
+}
+
+const inFlightUsageByKey = new Map<string, InFlightUsageRequest>();
+
+function makeAbortError(message = "aborted"): Error {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function runRawAgyUsageFetch(
+  options: FetchAgyUsageOptions,
+  signal: AbortSignal,
+  cachePath: string,
+): Promise<AgyUsageReport> {
+  return (async () => {
+    const binary = options.binary ?? (options.execFileOverride ? "agy" : await getAgyBinary());
+    const timeoutMs = options.timeoutMs ?? USAGE_TIMEOUT_MS;
+    const run = options.execFileOverride ?? defaultExec;
+    const report = await new Promise<AgyUsageReport>((resolve, reject) => {
+      run(
+        binary,
+        buildAgyUsageArgs(timeoutMs),
+        { timeout: timeoutMs, signal, encoding: "utf8", maxBuffer: 1024 * 1024 },
+        (error, stdout, stderr) => {
+          if (error) {
+            if (signal.aborted || error.name === "AbortError") {
+              reject(makeAbortError(error.message));
+              return;
+            }
+            reject(new Error(stderr.trim() || error.message));
             return;
           }
-          reject(new Error(stderr.trim() || error.message));
-          return;
-        }
-        try {
-          resolve(parseAgyUsageJson(stdout));
-        } catch (parseError) {
-          reject(parseError);
-        }
+          try {
+            resolve(parseAgyUsageJson(stdout));
+          } catch (parseError) {
+            reject(parseError);
+          }
+        },
+      );
+    });
+    if (cachePath) writeCachedAgyUsage(report, Date.now(), cachePath);
+    return report;
+  })();
+}
+
+/**
+ * Run `agy --print /usage` and parse the structured quota payload.
+ * Deduplicates concurrent in-process calls targeting the same cache path and
+ * persists the result into the shared cross-tab cache.
+ */
+export async function fetchAgyUsage(options: FetchAgyUsageOptions = {}): Promise<AgyUsageReport> {
+  if (options.signal?.aborted) throw makeAbortError();
+  const cachePath = options.cachePath !== undefined ? options.cachePath : usageCacheFile();
+  const key = cachePath || "__nocache__";
+
+  let flight = inFlightUsageByKey.get(key);
+  if (!flight) {
+    const controller = new AbortController();
+    const promise = runRawAgyUsageFetch(options, controller.signal, cachePath).finally(() => {
+      if (inFlightUsageByKey.get(key) === flight) {
+        inFlightUsageByKey.delete(key);
+      }
+    });
+    flight = { promise, controller, waiters: 0 };
+    inFlightUsageByKey.set(key, flight);
+  }
+
+  flight.waiters += 1;
+  const activeFlight = flight;
+
+  if (!options.signal) {
+    try {
+      return await activeFlight.promise;
+    } finally {
+      activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+    }
+  }
+
+  return new Promise<AgyUsageReport>((resolve, reject) => {
+    let settled = false;
+    const releaseWaiter = () => {
+      activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+      if (activeFlight.waiters === 0) {
+        activeFlight.controller.abort();
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      releaseWaiter();
+      reject(makeAbortError());
+    };
+    options.signal!.addEventListener("abort", onAbort, { once: true });
+    void activeFlight.promise.then(
+      (report) => {
+        if (settled) return;
+        settled = true;
+        options.signal!.removeEventListener("abort", onAbort);
+        activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+        resolve(report);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        options.signal!.removeEventListener("abort", onAbort);
+        activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+        reject(error);
       },
     );
   });
+}
+
+function tryAcquirePrewarmLock(lockPath: string, now: number): boolean {
+  try {
+    mkdirSync(path.dirname(lockPath), { recursive: true });
+    try {
+      const st = statSync(lockPath);
+      if (now - st.mtimeMs > USAGE_PREWARM_LOCK_MS) {
+        rmSync(lockPath, { force: true });
+      }
+    } catch {
+      // Lock file does not exist yet.
+    }
+    const fd = openSync(lockPath, "wx");
+    try {
+      writeFileSync(fd, `${process.pid}\n`, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Quietly refreshes the shared usage cache in the background when it is missing
+ * or older than `staleMs` (default 2 min). Uses a cross-process lock file so
+ * multiple Pi tabs never spawn duplicate `agy --print /usage` refreshes.
+ * Returns `true` if a refresh ran and succeeded, `false` if skipped or failed.
+ */
+export async function prewarmAgyUsage(options: PrewarmAgyUsageOptions = {}): Promise<boolean> {
+  const now = options.now ?? Date.now();
+  const staleMs = options.staleMs ?? USAGE_PREWARM_STALE_MS;
+  const cachePath = options.cachePath !== undefined ? options.cachePath : usageCacheFile();
+  if (!cachePath) return false;
+
+  const cached = readCachedAgyUsage(cachePath);
+  if (cached && now - cached.fetchedAt < staleMs) return false;
+
+  const lockPath = `${cachePath}.lock`;
+  if (!tryAcquirePrewarmLock(lockPath, now)) return false;
+
+  try {
+    await fetchAgyUsage({ ...options, cachePath });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      rmSync(lockPath, { force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
 }

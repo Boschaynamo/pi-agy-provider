@@ -193,7 +193,7 @@ import {
   type AgySubagentEntry,
 } from "./lib/subagents.ts";
 import { findAgyArtifact, listAgyArtifacts } from "./lib/artifacts.ts";
-import { fetchAgyUsage } from "./lib/usage.ts";
+import { fetchAgyUsage, prewarmAgyUsage } from "./lib/usage.ts";
 import {
   buildAgyRelayedInstructions,
   buildGoalContinuationPrompt,
@@ -2326,12 +2326,25 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     return { stopReason: latestStopReason, text: texts.join("\n") };
   };
 
+  let usagePrewarmController: AbortController | undefined;
+  const triggerUsagePrewarm = (ctx: ExtensionContext | undefined) => {
+    if (!ctx?.hasUI || usagePrewarmController) return;
+    const controller = new AbortController();
+    usagePrewarmController = controller;
+    void prewarmAgyUsage({ signal: controller.signal }).finally(() => {
+      if (usagePrewarmController === controller) usagePrewarmController = undefined;
+    });
+  };
+
   pi.on("agent_settled", async (event, ctx: ExtensionContext) => {
     persistToolSummaries();
     toolSummaries.clearTransient();
     setAgyCompactingUi(false);
     const settledOutcome = lastSettledOutcome;
     lastSettledOutcome = undefined;
+    if (ctx.model?.provider === "antigravity" || settledOutcome) {
+      triggerUsagePrewarm(ctx);
+    }
     const hadSubagentThisTurn = lastSettledSpawnedSubagent || subagentSpawnedThisTurn;
     lastSettledSpawnedSubagent = false;
     subagentSpawnedThisTurn = false;
@@ -2571,6 +2584,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     ensureSessionNamePolling();
     syncWrapperToolActivation(ctx.model?.provider);
     refreshToolModeStatus(ctx);
+    if (ctx.model?.provider === "antigravity") {
+      triggerUsagePrewarm(ctx);
+    }
     selectedModelKey = ctx.model ? `${ctx.model.provider}:${ctx.model.id}` : undefined;
     const restored =
       event.reason !== "fork" && ctx.model?.provider === "antigravity"
@@ -2809,6 +2825,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
+    usagePrewarmController?.abort();
+    usagePrewarmController = undefined;
     const initialConversationId = await captureActiveConversationId();
     if (!initialConversationId || (await agyConversationExists(initialConversationId))) {
       await syncSessionNameToAgy().catch(() => {});

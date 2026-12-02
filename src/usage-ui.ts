@@ -1,19 +1,257 @@
 /**
- * /agy-usage UI — same interaction as pi-usage `/usage`: a cancellable loader,
- * then ctx.ui.select with the formatted report as the title and Refresh / Close.
- * Data comes from lib/usage.ts (`agy --print /usage`).
+ * /agy-usage UI — instant stale-while-revalidate quota viewer.
+ *
+ * When a cached report exists in `<agentDir>/antigravity/usage-cache.json`,
+ * opens immediately (~0 ms) with the cached quota bars and silently refreshes
+ * in place if the cache is older than `USAGE_CACHE_FRESH_MS` (60s) or when the
+ * user triggers Refresh (`r` or Enter on Refresh). Falls back to a cancellable
+ * `BorderedLoader` only on the very first uncached run.
  */
 
-import { BorderedLoader, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { formatAgyUsageReport, type AgyUsageReport } from "../lib/usage.ts";
+import {
+  BorderedLoader,
+  type ExtensionCommandContext,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
+import {
+  matchesKey,
+  truncateToWidth,
+  visibleWidth,
+  type Component,
+  type TUI,
+} from "@earendil-works/pi-tui";
+import {
+  formatAgyUsageReport,
+  formatRemaining,
+  formatReset,
+  formatUsageAge,
+  readCachedAgyUsage,
+  remainingPercent,
+  sortUsageBuckets,
+  USAGE_CACHE_FRESH_MS,
+  usageBarParts,
+  usageQuotaTone,
+  usageWindowLabel,
+  type AgyUsageBucket,
+  type AgyUsageReport,
+  type CachedAgyUsage,
+} from "../lib/usage.ts";
 
-const REFRESH = "Refresh";
-const CLOSE = "Close";
+const ACTIONS = ["Refresh", "Close"] as const;
 
 type LoaderResult<T> = { ok: true; value: T } | { ok: false; error: unknown } | null;
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
+}
+
+function padRight(text: string, width: number): string {
+  const truncated = truncateToWidth(text, width, "…");
+  const w = visibleWidth(truncated);
+  return w < width ? truncated + " ".repeat(width - w) : truncated;
+}
+
+export interface AgyUsagePickerViewOptions {
+  freshMs?: number;
+  now?: () => number;
+}
+
+export class AgyUsagePickerView implements Component {
+  private tui: TUI;
+  private theme: Theme;
+  private fetchReport: (signal?: AbortSignal) => Promise<AgyUsageReport>;
+  private done: (result: null) => void;
+  private now: () => number;
+
+  private report: AgyUsageReport;
+  private fetchedAt: number;
+  private selectedAction = 0;
+  private refreshing = false;
+  private refreshError = "";
+  private disposed = false;
+  private refreshController: AbortController | undefined;
+
+  constructor(
+    tui: TUI,
+    theme: Theme,
+    initial: CachedAgyUsage,
+    fetchReport: (signal?: AbortSignal) => Promise<AgyUsageReport>,
+    done: (result: null) => void,
+    options: AgyUsagePickerViewOptions = {},
+  ) {
+    this.tui = tui;
+    this.theme = theme;
+    this.report = initial.report;
+    this.fetchedAt = initial.fetchedAt;
+    this.fetchReport = fetchReport;
+    this.done = done;
+    this.now = options.now ?? (() => Date.now());
+
+    const freshMs = options.freshMs ?? USAGE_CACHE_FRESH_MS;
+    if (this.now() - this.fetchedAt >= freshMs) {
+      this.startRefresh();
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.refreshController?.abort();
+    this.refreshController = undefined;
+  }
+
+  invalidate(): void {
+    // Dynamic render on demand.
+  }
+
+  private safeRequestRender(): void {
+    if (!this.disposed) this.tui.requestRender();
+  }
+
+  private startRefresh(): void {
+    if (this.refreshing || this.disposed) return;
+    this.refreshing = true;
+    this.refreshError = "";
+    const controller = new AbortController();
+    this.refreshController = controller;
+    this.safeRequestRender();
+
+    void this.fetchReport(controller.signal).then(
+      (fresh) => {
+        if (this.disposed || this.refreshController !== controller) return;
+        this.report = fresh;
+        this.fetchedAt = this.now();
+        this.refreshing = false;
+        this.refreshError = "";
+        this.refreshController = undefined;
+        this.safeRequestRender();
+      },
+      (error) => {
+        if (this.disposed || this.refreshController !== controller) return;
+        this.refreshing = false;
+        this.refreshController = undefined;
+        if (!isAbortError(error)) {
+          this.refreshError = error instanceof Error ? error.message : String(error);
+        }
+        this.safeRequestRender();
+      },
+    );
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, "escape") || data === "q") {
+      this.done(null);
+      return;
+    }
+    if (data === "r" || data === "R") {
+      this.startRefresh();
+      return;
+    }
+    if (matchesKey(data, "up") || data === "k") {
+      this.selectedAction = (this.selectedAction - 1 + ACTIONS.length) % ACTIONS.length;
+      this.safeRequestRender();
+      return;
+    }
+    if (matchesKey(data, "down") || data === "j" || matchesKey(data, "tab")) {
+      this.selectedAction = (this.selectedAction + 1) % ACTIONS.length;
+      this.safeRequestRender();
+      return;
+    }
+    if (matchesKey(data, "enter") || data === " ") {
+      if (ACTIONS[this.selectedAction] === "Refresh") {
+        this.startRefresh();
+      } else {
+        this.done(null);
+      }
+    }
+  }
+
+  private renderStyledBucket(bucket: AgyUsageBucket, nowDate: Date): string {
+    const label = `${usageWindowLabel(bucket)}:`.padEnd(18);
+    const tone = usageQuotaTone(bucket.remainingFraction);
+    const { filled, empty } = usageBarParts(bucket.remainingFraction);
+    const pct = remainingPercent(bucket.remainingFraction);
+    const pctText = `${pct}% left`;
+
+    const bar =
+      this.theme.fg("dim", "[") +
+      this.theme.fg(tone, filled) +
+      this.theme.fg("dim", empty) +
+      this.theme.fg("dim", "]");
+    const styledPct =
+      tone === "error"
+        ? this.theme.bold(this.theme.fg("error", pctText))
+        : this.theme.fg(tone, pctText);
+
+    const reset = bucket.resetTime ? formatReset(bucket.resetTime, nowDate) : undefined;
+    const remaining = bucket.resetTime ? formatRemaining(bucket.resetTime, nowDate) : undefined;
+    let resetPart = "";
+    if (remaining && reset) {
+      resetPart =
+        this.theme.fg("dim", " · resets ") +
+        this.theme.fg("accent", `in ${remaining}`) +
+        " " +
+        this.theme.fg("dim", `(${reset})`);
+    } else if (remaining) {
+      resetPart =
+        this.theme.fg("dim", " · resets ") + this.theme.fg("accent", `in ${remaining}`);
+    } else if (reset) {
+      resetPart = this.theme.fg("dim", ` · resets (${reset})`);
+    }
+
+    return `   ${this.theme.fg("muted", label)}${bar} ${styledPct}${resetPart}`;
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(36, width);
+    const innerW = safeWidth - 2;
+    const b = (s: string) => this.theme.fg("border", s);
+
+    const title = " Antigravity Quota ";
+    const titleFill = Math.max(0, innerW - visibleWidth(title));
+    const top = `${b("╭")}${this.theme.bold(this.theme.fg("accent", title))}${b("─".repeat(titleFill) + "╮")}`;
+
+    const content: string[] = [""];
+    const nowDate = new Date(this.now());
+    this.report.groups.forEach((group, groupIdx) => {
+      if (groupIdx > 0) content.push("");
+      content.push(` ${this.theme.bold(this.theme.fg("accent", group.name))}`);
+      const buckets = sortUsageBuckets(group.buckets);
+      buckets.forEach((bucket, bucketIdx) => {
+        if (bucketIdx > 0) content.push("");
+        content.push(this.renderStyledBucket(bucket, nowDate));
+      });
+    });
+    content.push("");
+
+    const age = formatUsageAge(this.fetchedAt, this.now());
+    const statusParts = [`Updated ${age}`];
+    if (this.refreshing) statusParts.push("refreshing…");
+    content.push(` ${this.theme.fg("dim", statusParts.join(" · "))}`);
+    if (this.refreshError) {
+      content.push(` ${this.theme.fg("error", `Refresh failed: ${this.refreshError}`)}`);
+    }
+    content.push("");
+
+    for (let i = 0; i < ACTIONS.length; i++) {
+      const label = ACTIONS[i]!;
+      const selected = i === this.selectedAction;
+      const prefix = selected ? "▸ " : "  ";
+      const suffix = label === "Refresh" && this.refreshing ? " (running…)" : "";
+      const rowText = ` ${prefix}${label}${suffix}`;
+      content.push(
+        selected
+          ? this.theme.bg("selectedBg", this.theme.fg("accent", padRight(rowText, innerW)))
+          : this.theme.fg("muted", rowText),
+      );
+    }
+
+    content.push("");
+    content.push(` ${this.theme.fg("dim", "↑↓ select · Enter confirm · r refresh · Esc close")}`);
+
+    const body = content.map((line) => `${b("│")}${padRight(line, innerW)}${b("│")}`);
+    const bottom = b(`╰${"─".repeat(innerW)}╯`);
+    return [top, ...body, bottom];
+  }
 }
 
 async function runWithLoader<T>(
@@ -50,11 +288,22 @@ function notifyError(ctx: ExtensionCommandContext, error: unknown): void {
   ctx.ui.notify(`agy-usage: ${error instanceof Error ? error.message : error}`, "error");
 }
 
-/** Entry point: fetch quotas (with a TUI loader) and open the /usage-style menu. */
+export interface OpenAgyUsagePickerOptions {
+  readCached?: () => CachedAgyUsage | undefined;
+}
+
+/**
+ * Entry point: opens immediately from shared cache when available (refreshing
+ * stale entries live in place), falling back to a cancellable loader only when
+ * no cached report exists yet.
+ */
 export async function openAgyUsagePicker(
   ctx: ExtensionCommandContext,
   fetchReport: (signal?: AbortSignal) => Promise<AgyUsageReport>,
+  options: OpenAgyUsagePickerOptions = {},
 ): Promise<void> {
+  const readCached = options.readCached ?? (() => readCachedAgyUsage());
+
   if (!ctx.hasUI) {
     try {
       ctx.ui.notify(formatAgyUsageReport(await fetchReport()), "info");
@@ -66,28 +315,15 @@ export async function openAgyUsagePicker(
 
   const controller = new AbortController();
   try {
-    let report = await runWithLoader(ctx, "Checking agy quota…", controller.signal, fetchReport);
-    if (!report) return;
-    while (!controller.signal.aborted) {
-      const action = await ctx.ui.select(formatAgyUsageReport(report), [REFRESH, CLOSE], {
-        signal: controller.signal,
-      });
-      if (!action || action === CLOSE) return;
-      if (action === REFRESH) {
-        try {
-          const refreshed = await runWithLoader(
-            ctx,
-            "Refreshing usage…",
-            controller.signal,
-            fetchReport,
-          );
-          if (refreshed) report = refreshed;
-        } catch (error) {
-          if (isAbortError(error)) return;
-          notifyError(ctx, error);
-        }
-      }
+    let initial = readCached();
+    if (!initial) {
+      const report = await runWithLoader(ctx, "Checking agy quota…", controller.signal, fetchReport);
+      if (!report) return;
+      initial = { report, fetchedAt: Date.now() };
     }
+    await ctx.ui.custom<null>((tui, theme, _keybindings, done) => {
+      return new AgyUsagePickerView(tui, theme, initial, fetchReport, done);
+    });
   } catch (error) {
     if (isAbortError(error)) return;
     notifyError(ctx, error);
