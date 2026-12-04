@@ -41,7 +41,17 @@ import {
 import { AGY_COMPACTION_ENTRY, AGY_STALL_ENTRY, formatAgyStallSummary } from "../lib/agy-compaction.ts";
 import { AgyStallError, redactAgySecrets } from "../lib/agy-client.ts";
 import { newTurnOutcome, type AgyActivity } from "../lib/reducer.ts";
-import { AgyPiBridge } from "../lib/bridge.ts";
+import {
+  AgyPiBridge,
+  DEFAULT_BRIDGED_BASH_TIMEOUT_SECONDS,
+  DEFAULT_BRIDGED_BG_WAIT_TIMEOUT_MS,
+  MAX_BRIDGED_BASH_TIMEOUT_SECONDS,
+  MAX_BRIDGED_BG_WAIT_TIMEOUT_MS,
+  augmentBridgedToolParameters,
+  normalizeBridgedToolArgs,
+  resolveBridgedTimeoutLimits,
+  type BridgeCallAbandonedEvent,
+} from "../lib/bridge.ts";
 import { createAgyTurnExecutor } from "../lib/agy-driver.ts";
 import { createPrivateMcpConfig } from "../lib/mcp-config.ts";
 import { formatAgyCall } from "../lib/render.ts";
@@ -3493,4 +3503,214 @@ test("acpUsageToAgyUsage reconciles ACP 1.5.0 and legacy counters and quota erro
     ),
     undefined,
   );
+});
+
+test("normalizeBridgedToolArgs and AgyPiBridge tools/list bound bash and bg_wait timeouts below agy's 180s MCP deadline", async () => {
+  // Missing bash timeout gets the default below agy's 180s MCP timeout
+  assert.deepEqual(normalizeBridgedToolArgs("bash", { command: "ssh prod uptime" }), {
+    command: "ssh prod uptime",
+    timeout: DEFAULT_BRIDGED_BASH_TIMEOUT_SECONDS,
+  });
+  // Explicit shorter timeout is preserved
+  assert.deepEqual(normalizeBridgedToolArgs("bash", { command: "echo hi", timeout: 25 }), {
+    command: "echo hi",
+    timeout: 25,
+  });
+  // Explicit timeout above the bridge cap is clamped below 180s
+  assert.deepEqual(normalizeBridgedToolArgs("bash", { command: "sleep 300", timeout: 300 }), {
+    command: "sleep 300",
+    timeout: MAX_BRIDGED_BASH_TIMEOUT_SECONDS,
+  });
+  // Invalid timeout values are left untouched so Pi's validator surfaces them
+  assert.deepEqual(normalizeBridgedToolArgs("bash", { command: "echo hi", timeout: 0 }), {
+    command: "echo hi",
+    timeout: 0,
+  });
+
+  // bg_wait defaults and caps timeoutMs unless nonBlocking is true
+  assert.deepEqual(normalizeBridgedToolArgs("bg_wait", { all: true }), {
+    all: true,
+    timeoutMs: DEFAULT_BRIDGED_BG_WAIT_TIMEOUT_MS,
+  });
+  assert.deepEqual(normalizeBridgedToolArgs("bg_wait", { id: "t1", timeoutMs: 1_800_000 }), {
+    id: "t1",
+    timeoutMs: MAX_BRIDGED_BG_WAIT_TIMEOUT_MS,
+  });
+  assert.deepEqual(normalizeBridgedToolArgs("bg_wait", { id: "t1", nonBlocking: true }), {
+    id: "t1",
+    nonBlocking: true,
+  });
+
+  // Other tools are left untouched
+  const readArgs = { path: "/tmp/file.txt" };
+  assert.equal(normalizeBridgedToolArgs("read", readArgs), readArgs);
+
+  // Env override adjusts default and raises max when explicitly set higher
+  assert.equal(
+    resolveBridgedTimeoutLimits({ AGY_BRIDGE_BASH_TIMEOUT_S: "90" }).defaultBashTimeoutSeconds,
+    90,
+  );
+  assert.equal(
+    resolveBridgedTimeoutLimits({ AGY_BRIDGE_BASH_TIMEOUT_S: "240" }).maxBashTimeoutSeconds,
+    240,
+  );
+
+  // tools/list advertises the bridged timeout bounds without mutating the original schema
+  const originalBashSchema = {
+    type: "object",
+    properties: {
+      command: { type: "string", description: "Shell command" },
+      timeout: { type: "number", description: "Timeout in seconds (optional, no default timeout)" },
+    },
+  };
+  const augmented = augmentBridgedToolParameters("bash", originalBashSchema) as {
+    properties: { timeout: { description: string } };
+  };
+  assert.match(augmented.properties.timeout.description, /defaults to 150s and capped at 165s/);
+  assert.equal(
+    originalBashSchema.properties.timeout.description,
+    "Timeout in seconds (optional, no default timeout)",
+  );
+
+  const bridge = new AgyPiBridge("pi-bridge-timeout-schema");
+  bridge.setToolSource(() => [
+    { name: "bash", description: "Run shell", parameters: originalBashSchema },
+  ]);
+  bridge.refreshTools();
+  await bridge.start();
+  try {
+    const resp = await fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const body = (await resp.json()) as {
+      result: { tools: Array<{ name: string; inputSchema: { properties: { timeout: { description: string } } } }> };
+    };
+    const bashDef = body.result.tools.find((t) => t.name === "pi__bash");
+    assert.ok(bashDef);
+    assert.match(bashDef.inputSchema.properties.timeout.description, /defaults to 150s/);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("AgyPiBridge clears pending calls and fires onCallAbandoned on notifications/cancelled and premature HTTP disconnects", async () => {
+  const bridge = new AgyPiBridge("pi-bridge-abandon", { progressKeepaliveMs: 25 });
+  bridge.setToolSource(() => [
+    { name: "bash", description: "Shell", parameters: { type: "object" } },
+  ]);
+  bridge.refreshTools();
+  const dispatched: string[] = [];
+  const abandoned: BridgeCallAbandonedEvent[] = [];
+  bridge.setOnCall((call) => {
+    dispatched.push(call.id);
+    return true;
+  });
+  bridge.setOnCallAbandoned((event) => abandoned.push(event));
+  await bridge.start();
+
+  try {
+    // 1. JSON-RPC notifications/cancelled clears the matching pending call immediately
+    const call1Promise = fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 101,
+        method: "tools/call",
+        params: { name: "pi__bash", arguments: { command: "sleep 60" } },
+      }),
+    }).then((r) => r.json() as Promise<{ result?: { isError?: boolean; content?: Array<{ text?: string }> } }>);
+
+    while (bridge.pendingCount < 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const call1Id = dispatched[0]!;
+    assert.equal(bridge.isAwaiting(call1Id), true);
+
+    const cancelResp = await fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 101, reason: "context deadline exceeded" },
+      }),
+    });
+    assert.equal(cancelResp.status, 202);
+
+    const call1Outcome = await call1Promise;
+    assert.equal(call1Outcome.result?.isError, true);
+    assert.match(call1Outcome.result?.content?.[0]?.text ?? "", /context deadline exceeded/);
+    assert.equal(bridge.pendingCount, 0);
+    assert.equal(bridge.resolveCall(call1Id, { content: "too-late", isError: false }), false);
+    assert.equal(abandoned.length, 1);
+    assert.equal(abandoned[0]?.id, call1Id);
+
+    // 2. Premature HTTP client abort on a plain JSON tools/call cleans up pending entry
+    const abortJson = new AbortController();
+    const call2Promise = fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: abortJson.signal,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 102,
+        method: "tools/call",
+        params: { name: "pi__bash", arguments: { command: "sleep 60" } },
+      }),
+    }).catch(() => undefined);
+
+    while (bridge.pendingCount < 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const call2Id = dispatched[1]!;
+    abortJson.abort();
+    await call2Promise;
+
+    for (let i = 0; i < 40 && bridge.pendingCount > 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(bridge.pendingCount, 0);
+    assert.equal(abandoned.length, 2);
+    assert.equal(abandoned[1]?.id, call2Id);
+
+    // 3. Premature HTTP client abort on an SSE progress tools/call also cleans up pending entry
+    const abortSse = new AbortController();
+    const call3Resp = await fetch(bridge.url!, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      signal: abortSse.signal,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 103,
+        method: "tools/call",
+        params: {
+          name: "pi__bash",
+          arguments: { command: "sleep 60" },
+          _meta: { progressToken: "tok-abandon" },
+        },
+      }),
+    });
+    assert.equal(call3Resp.status, 200);
+    while (bridge.pendingCount < 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const call3Id = dispatched[2]!;
+    abortSse.abort();
+    await call3Resp.body?.cancel().catch(() => undefined);
+
+    for (let i = 0; i < 40 && bridge.pendingCount > 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(bridge.pendingCount, 0);
+    assert.equal(abandoned.length, 3);
+    assert.equal(abandoned[2]?.id, call3Id);
+  } finally {
+    await bridge.close();
+  }
 });

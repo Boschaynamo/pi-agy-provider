@@ -29,6 +29,120 @@ export const BRIDGE_TOOL_PREFIX = "pi__";
 /** Per-call cap; must stay below agy's 600s turn timeout so agy can still report the failure. */
 export const BRIDGE_CALL_TIMEOUT_MS = 480_000;
 export const DEFAULT_BRIDGE_PROGRESS_KEEPALIVE_MS = 15_000;
+/**
+ * `agy`'s internal MCP client enforces a hard 180s (3m0s) per-call deadline.
+ * Pi's `bash` tool has no default timeout, so an unguarded command (e.g. a hung
+ * `ssh`) outlives `agy`'s 180s MCP timeout and leaves Pi blocked on the stale
+ * tool call after `agy` has moved on. Default and cap bridged `bash` / `bg_wait`
+ * timeouts below 180s so Pi returns a clean timeout result before `agy` drops
+ * the MCP request.
+ */
+export const DEFAULT_BRIDGED_BASH_TIMEOUT_SECONDS = 150;
+export const MAX_BRIDGED_BASH_TIMEOUT_SECONDS = 165;
+export const DEFAULT_BRIDGED_BG_WAIT_TIMEOUT_MS = 150_000;
+export const MAX_BRIDGED_BG_WAIT_TIMEOUT_MS = 165_000;
+
+export interface BridgedTimeoutLimits {
+  defaultBashTimeoutSeconds: number;
+  maxBashTimeoutSeconds: number;
+  defaultBgWaitTimeoutMs: number;
+  maxBgWaitTimeoutMs: number;
+}
+
+export function resolveBridgedTimeoutLimits(
+  env: NodeJS.ProcessEnv = process.env,
+): BridgedTimeoutLimits {
+  const rawBash = env.AGY_BRIDGE_BASH_TIMEOUT_S?.trim();
+  const parsedBash = rawBash ? Number(rawBash) : Number.NaN;
+  const defaultBashTimeoutSeconds =
+    Number.isFinite(parsedBash) && parsedBash >= 1
+      ? Math.trunc(parsedBash)
+      : DEFAULT_BRIDGED_BASH_TIMEOUT_SECONDS;
+  const maxBashTimeoutSeconds = Math.max(
+    MAX_BRIDGED_BASH_TIMEOUT_SECONDS,
+    defaultBashTimeoutSeconds,
+  );
+  return {
+    defaultBashTimeoutSeconds,
+    maxBashTimeoutSeconds,
+    defaultBgWaitTimeoutMs: DEFAULT_BRIDGED_BG_WAIT_TIMEOUT_MS,
+    maxBgWaitTimeoutMs: MAX_BRIDGED_BG_WAIT_TIMEOUT_MS,
+  };
+}
+
+/**
+ * Bound bridged tool timeout arguments below `agy`'s 180s MCP deadline so Pi
+ * returns a clean timeout instead of desynchronizing Pi and `agy`. Invalid
+ * user values (<= 0, non-numeric) are left untouched for Pi's own validation.
+ */
+export function normalizeBridgedToolArgs(
+  tool: string,
+  args: JsonObject,
+  limits: Partial<BridgedTimeoutLimits> = {},
+): JsonObject {
+  const resolved = { ...resolveBridgedTimeoutLimits(), ...limits };
+  if (tool === "bash") {
+    const raw = (args as Record<string, unknown>).timeout;
+    if (raw === undefined || raw === null) {
+      return { ...args, timeout: resolved.defaultBashTimeoutSeconds };
+    }
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > resolved.maxBashTimeoutSeconds) {
+      return { ...args, timeout: resolved.maxBashTimeoutSeconds };
+    }
+    return args;
+  }
+  if (tool === "bg_wait") {
+    const record = args as Record<string, unknown>;
+    if (record.nonBlocking === true) return args;
+    const raw = record.timeoutMs;
+    if (raw === undefined || raw === null) {
+      return { ...args, timeoutMs: resolved.defaultBgWaitTimeoutMs };
+    }
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > resolved.maxBgWaitTimeoutMs) {
+      return { ...args, timeoutMs: resolved.maxBgWaitTimeoutMs };
+    }
+    return args;
+  }
+  return args;
+}
+
+/**
+ * Advertise the bridge timeout bounds in the MCP schema exposed to `agy`
+ * without mutating Pi's original tool parameter object.
+ */
+export function augmentBridgedToolParameters(
+  tool: string,
+  parameters: unknown,
+  limits: Partial<BridgedTimeoutLimits> = {},
+): unknown {
+  if ((tool !== "bash" && tool !== "bg_wait") || !parameters || typeof parameters !== "object") {
+    return parameters;
+  }
+  const schema = parameters as { properties?: Record<string, unknown> };
+  const props = schema.properties;
+  if (!props || typeof props !== "object") return parameters;
+
+  const resolved = { ...resolveBridgedTimeoutLimits(), ...limits };
+  const key = tool === "bash" ? "timeout" : "timeoutMs";
+  const prop = props[key];
+  if (!prop || typeof prop !== "object") return parameters;
+
+  const note =
+    tool === "bash"
+      ? `Timeout in seconds (optional; defaults to ${resolved.defaultBashTimeoutSeconds}s and capped at ${resolved.maxBashTimeoutSeconds}s over the Antigravity MCP bridge — use bg_run for longer commands)`
+      : `Max wait in ms (optional; defaults to ${resolved.defaultBgWaitTimeoutMs}ms and capped at ${resolved.maxBgWaitTimeoutMs}ms over the Antigravity MCP bridge)`;
+
+  return {
+    ...schema,
+    properties: {
+      ...props,
+      [key]: {
+        ...(prop as Record<string, unknown>),
+        description: note,
+      },
+    },
+  };
+}
 
 export interface BridgeToolDef {
   /** Real pi tool name (without the `pi__` prefix). */
@@ -90,7 +204,14 @@ export interface BridgeCall {
   args: JsonObject;
 }
 
+export interface BridgeCallAbandonedEvent {
+  id: string;
+  tool: string;
+  reason: string;
+}
+
 type PendingCall = BridgeCall & {
+  rpcId?: number | string | null;
   resolve: (result: BridgeCallResult) => void;
   timer: NodeJS.Timeout;
 };
@@ -109,6 +230,8 @@ interface JsonRpcRequest {
     protocolVersion?: string;
     name?: string;
     arguments?: JsonObject;
+    requestId?: string | number;
+    reason?: string;
     _meta?: {
       progressToken?: string | number;
     };
@@ -142,6 +265,8 @@ export class AgyPiBridge {
   readonly serverName: string;
   /** Callback that routes a call into the live agy turn controller. Returns false when no turn is active. */
   #onCall: ((call: BridgeCall) => boolean) | undefined;
+  /** Callback fired when an in-flight bridged call is cancelled/dropped by the MCP client or times out. */
+  #onCallAbandoned: ((event: BridgeCallAbandonedEvent) => void) | undefined;
   /** Source of the current active-tool snapshot, invoked once per provider request. */
   #toolSource: (() => BridgeToolDef[]) | undefined;
   /** Replaced wholesale on every skills refresh (activate_skill, or empty). */
@@ -168,6 +293,10 @@ export class AgyPiBridge {
 
   setOnCall(onCall: (call: BridgeCall) => boolean): void {
     this.#onCall = onCall;
+  }
+
+  setOnCallAbandoned(handler?: (event: BridgeCallAbandonedEvent) => void): void {
+    this.#onCallAbandoned = handler;
   }
 
   setToolSource(toolSource: () => BridgeToolDef[]): void {
@@ -222,7 +351,7 @@ export class AgyPiBridge {
           name: `${BRIDGE_TOOL_PREFIX}${tool.name}`,
           description:
             tool.description || `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
-          inputSchema: tool.parameters,
+          inputSchema: augmentBridgedToolParameters(tool.name, tool.parameters),
         })),
       ...[...this.#dynamic].map(([name, definition]) => ({
         name: `${BRIDGE_TOOL_PREFIX}${name}`,
@@ -313,6 +442,29 @@ export class AgyPiBridge {
     return true;
   }
 
+  #abandonPendingCall(callId: string, reason: string): boolean {
+    const pending = this.#pending.get(callId);
+    if (!pending) return false;
+    this.#pending.delete(callId);
+    clearTimeout(pending.timer);
+    pending.resolve({ content: reason, isError: true });
+    try {
+      this.#onCallAbandoned?.({ id: pending.id, tool: pending.tool, reason });
+    } catch {
+      // Never let an observer failure break HTTP cleanup.
+    }
+    return true;
+  }
+
+  #abandonPendingByRpcId(rpcId: string | number, reason: string): boolean {
+    for (const pending of this.#pending.values()) {
+      if (pending.rpcId === rpcId) {
+        return this.#abandonPendingCall(pending.id, reason);
+      }
+    }
+    return false;
+  }
+
   // --- HTTP / JSON-RPC -----------------------------------------------------
 
   #handleHttp(req: IncomingMessage, res: ServerResponse): void {
@@ -350,6 +502,25 @@ export class AgyPiBridge {
         acceptHeader.includes("text/event-stream") &&
         (typeof progressToken === "string" || typeof progressToken === "number");
 
+      let registeredCallId: string | undefined;
+      let clientDisconnected = false;
+      const abandonIfDisconnected = () => {
+        if (res.writableEnded) return;
+        clientDisconnected = true;
+        if (registeredCallId) {
+          this.#abandonPendingCall(
+            registeredCallId,
+            "antigravity: MCP HTTP client closed before Pi returned the tool result.",
+          );
+        }
+      };
+      const onRegistered = (callId: string) => {
+        registeredCallId = callId;
+        if (clientDisconnected || res.destroyed) {
+          abandonIfDisconnected();
+        }
+      };
+
       if (useSseProgress) {
         res.writeHead(200, {
           "content-type": "text/event-stream",
@@ -363,6 +534,10 @@ export class AgyPiBridge {
           if (!keepalive) return;
           clearInterval(keepalive);
           keepalive = undefined;
+        };
+        const onSseClose = () => {
+          stopKeepalive();
+          abandonIfDisconnected();
         };
         const sendProgress = () => {
           if (res.writableEnded || res.destroyed) {
@@ -380,12 +555,12 @@ export class AgyPiBridge {
           };
           res.write(`event: message\ndata: ${JSON.stringify(frame)}\n\n`);
         };
-        res.once("close", stopKeepalive);
+        res.once("close", onSseClose);
         sendProgress();
         keepalive = setInterval(sendProgress, this.#progressKeepaliveMs);
         keepalive.unref?.();
 
-        void this.#handleRpc(rpc)
+        void this.#handleRpc(rpc, onRegistered)
           .then(
             (response) => {
               stopKeepalive();
@@ -408,37 +583,47 @@ export class AgyPiBridge {
             },
           )
           .finally(() => {
-            res.off("close", stopKeepalive);
+            res.off("close", onSseClose);
             stopKeepalive();
           });
         return;
       }
 
-      void this.#handleRpc(rpc).then(
-        (response) => {
-          if (!response) {
-            // Notification: no body per the streamable HTTP spec.
-            res.writeHead(202);
-            res.end();
-            return;
-          }
-          res.writeHead(200, {
-            "content-type": "application/json",
-            "mcp-session-id": SESSION_ID,
-          });
-          res.end(JSON.stringify(response));
-        },
-        () => {
-          res.writeHead(500, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error" } }),
-          );
-        },
-      );
+      res.once("close", abandonIfDisconnected);
+      void this.#handleRpc(rpc, onRegistered)
+        .then(
+          (response) => {
+            if (res.writableEnded || res.destroyed) return;
+            if (!response) {
+              // Notification: no body per the streamable HTTP spec.
+              res.writeHead(202);
+              res.end();
+              return;
+            }
+            res.writeHead(200, {
+              "content-type": "application/json",
+              "mcp-session-id": SESSION_ID,
+            });
+            res.end(JSON.stringify(response));
+          },
+          () => {
+            if (res.writableEnded || res.destroyed) return;
+            res.writeHead(500, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error" } }),
+            );
+          },
+        )
+        .finally(() => {
+          res.off("close", abandonIfDisconnected);
+        });
     });
   }
 
-  async #handleRpc(rpc: JsonRpcRequest): Promise<Record<string, unknown> | undefined> {
+  async #handleRpc(
+    rpc: JsonRpcRequest,
+    onRegistered?: (callId: string) => void,
+  ): Promise<Record<string, unknown> | undefined> {
     const base = { jsonrpc: "2.0", id: rpc.id ?? null };
     switch (rpc.method) {
       case "initialize": {
@@ -452,8 +637,21 @@ export class AgyPiBridge {
         };
       }
       case "notifications/initialized":
-      case "notifications/cancelled":
         return undefined; // notification — 202, no body
+      case "notifications/cancelled": {
+        const requestId = rpc.params?.requestId;
+        if (typeof requestId === "string" || typeof requestId === "number") {
+          const detail =
+            typeof rpc.params?.reason === "string" && rpc.params.reason.trim()
+              ? ` (${rpc.params.reason.trim()})`
+              : "";
+          this.#abandonPendingByRpcId(
+            requestId,
+            `antigravity: MCP request cancelled by client${detail}.`,
+          );
+        }
+        return undefined; // notification — 202, no body
+      }
       case "tools/list": {
         return {
           ...base,
@@ -466,7 +664,7 @@ export class AgyPiBridge {
                   description:
                     tool.description ||
                     `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
-                  inputSchema: tool.parameters,
+                  inputSchema: augmentBridgedToolParameters(tool.name, tool.parameters),
                 })),
               ...[...this.#dynamic].map(([name, definition]) => ({
                 name: `${BRIDGE_TOOL_PREFIX}${name}`,
@@ -480,7 +678,7 @@ export class AgyPiBridge {
       case "tools/call": {
         const name = rpc.params?.name ?? "";
         const args = rpc.params?.arguments ?? {};
-        const result = await this.#routeCall(name, args);
+        const result = await this.#routeCall(name, args, rpc.id, onRegistered);
         return {
           ...base,
           result: {
@@ -505,7 +703,12 @@ export class AgyPiBridge {
    * to execute it. Fails closed: no active turn, unknown tool, or timeout
    * all produce an isError result rather than hanging agy.
    */
-  async #routeCall(mcpName: string, args: JsonObject): Promise<BridgeCallResult> {
+  async #routeCall(
+    mcpName: string,
+    args: JsonObject,
+    rpcId?: number | string | null,
+    onRegistered?: (callId: string) => void,
+  ): Promise<BridgeCallResult> {
     if (!mcpName.startsWith(BRIDGE_TOOL_PREFIX)) {
       return {
         content: `antigravity: unknown tool "${mcpName}" — only ${BRIDGE_TOOL_PREFIX}* bridge tools exist.`,
@@ -516,12 +719,17 @@ export class AgyPiBridge {
     const dynamic = this.#dynamic.get(tool);
     if (dynamic) return dynamic.handler(args);
     if (this.#tools.some((def) => def.name === tool)) {
-      return this.#routeToPiTool(tool, args);
+      return this.#routeToPiTool(tool, args, rpcId, onRegistered);
     }
     return { content: `antigravity: tool "${tool}" is not currently active in pi.`, isError: true };
   }
 
-  async #routeToPiTool(tool: string, args: JsonObject): Promise<BridgeCallResult> {
+  async #routeToPiTool(
+    tool: string,
+    args: JsonObject,
+    rpcId?: number | string | null,
+    onRegistered?: (callId: string) => void,
+  ): Promise<BridgeCallResult> {
     const id = `pi-bridge-${++this.#seq}`;
     const dispatched = this.#onCall?.({ id, tool, args }) ?? false;
     if (!dispatched) {
@@ -532,21 +740,22 @@ export class AgyPiBridge {
     }
     return new Promise<BridgeCallResult>((resolve) => {
       const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        resolve({
-          content: `antigravity: pi tool "${tool}" did not return within ${Math.round(BRIDGE_CALL_TIMEOUT_MS / 1000)}s.`,
-          isError: true,
-        });
+        this.#abandonPendingCall(
+          id,
+          `antigravity: pi tool "${tool}" did not return within ${Math.round(BRIDGE_CALL_TIMEOUT_MS / 1000)}s.`,
+        );
       }, BRIDGE_CALL_TIMEOUT_MS);
       timer.unref?.();
       const pending: PendingCall = {
         id,
         tool,
         args,
+        rpcId,
         resolve,
         timer,
       };
       this.#pending.set(id, pending);
+      onRegistered?.(id);
     });
   }
 }

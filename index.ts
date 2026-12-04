@@ -90,7 +90,12 @@ import {
 } from "./lib/tool-mode-settings.ts";
 import { removeMcpCacheEntry } from "./lib/mcp-cache.ts";
 import { createPrivateMcpConfig } from "./lib/mcp-config.ts";
-import { AgyPiBridge, selectBridgedTools, type PiToolInfo } from "./lib/bridge.ts";
+import {
+  AgyPiBridge,
+  normalizeBridgedToolArgs,
+  selectBridgedTools,
+  type PiToolInfo,
+} from "./lib/bridge.ts";
 import { createBridgeLifecycleManager } from "./lib/bridge-lifecycle.ts";
 import {
   ACTIVATE_SKILL_TOOL_NAME,
@@ -1174,6 +1179,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   const bridge = new AgyPiBridge(mcpConfig.serverName);
   const bridgeToken = randomUUID();
   const piToolsAgent = createPiToolsAgent(path.join(mcpConfig.directory, ".agents", "agents"));
+  const runningBridgeTools = new Map<string, string>();
   bridge.requireToken(bridgeToken);
   bridge.setOnCall((call) => {
     const cleanedArgs = toolSummaries.recordBridgeCall(
@@ -1181,7 +1187,15 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       bridge.getToolParameters(call.tool),
     );
     persistToolSummaries();
-    return service.pushBridgeCall({ ...call, args: cleanedArgs });
+    const boundedArgs = normalizeBridgedToolArgs(call.tool, cleanedArgs);
+    return service.pushBridgeCall({ ...call, args: boundedArgs });
+  });
+  bridge.setOnCallAbandoned(({ id, tool }) => {
+    if (!runningBridgeTools.has(id)) return;
+    tasksUi?.notify(
+      `Antigravity dropped the MCP wait for ${tool} (${id}) — press Esc if the command is stuck, or wait for late result recovery.`,
+      "warning",
+    );
   });
 
   const bridgeManager = createBridgeLifecycleManager({
@@ -2336,7 +2350,18 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     });
   };
 
+  pi.on("tool_execution_start", (event) => {
+    if (event.toolCallId.startsWith("pi-bridge-")) {
+      runningBridgeTools.set(event.toolCallId, event.toolName);
+    }
+  });
+
+  pi.on("tool_execution_end", (event) => {
+    runningBridgeTools.delete(event.toolCallId);
+  });
+
   pi.on("agent_settled", async (event, ctx: ExtensionContext) => {
+    runningBridgeTools.clear();
     persistToolSummaries();
     toolSummaries.clearTransient();
     setAgyCompactingUi(false);
