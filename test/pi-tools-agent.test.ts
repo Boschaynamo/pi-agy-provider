@@ -200,6 +200,16 @@ test("Pi tool agent scopes MCP to its bridge and removes only its own configurat
   assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__fetch_content?.eager, true);
   assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__grep?.eager, true);
   assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__codemode?.eager, true);
+  assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__subagent?.eager, true);
+  assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__subagent_supervisor?.eager, true);
+  assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__contact_supervisor?.eager, true);
+  assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__bg_run?.eager, true);
+  assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__bg_status?.eager, true);
+  assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__bg_logs?.eager, true);
+  assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__bg_kill?.eager, true);
+  assert.equal(EAGER_PI_BRIDGE_TOOLS_CONFIG.pi__bg_wait?.eager, true);
+  assert.equal(agentMarkdown.includes("pi__subagent"), true);
+  assert.equal(agentMarkdown.includes("pi__bg_run"), true);
   assert.equal(definition.mainAgent, true);
   assert.equal(definition.inheritCustomizations, false);
   assert.deepEqual(definition.mcpServers, [
@@ -1777,6 +1787,8 @@ test("buildPiToolsTrajectoryMetadataFields encodes native specialty tools and la
   }
   assert.equal(blob.includes(Buffer.from("pi__web_search", "utf8")), true);
   assert.equal(blob.includes(Buffer.from("pi__fetch_content", "utf8")), true);
+  assert.equal(blob.includes(Buffer.from("pi__subagent", "utf8")), true);
+  assert.equal(blob.includes(Buffer.from("pi__bg_run", "utf8")), true);
 
   // 1x1 transparent PNG in base64
   const tinyPngBase64 =

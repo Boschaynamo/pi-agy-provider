@@ -21,6 +21,14 @@ export const EAGER_PI_BRIDGE_TOOLS = [
   "pi__source_check",
   "pi__x_search",
   "pi__codemode",
+  "pi__subagent",
+  "pi__subagent_supervisor",
+  "pi__contact_supervisor",
+  "pi__bg_run",
+  "pi__bg_status",
+  "pi__bg_logs",
+  "pi__bg_kill",
+  "pi__bg_wait",
 ] as const;
 
 /**
